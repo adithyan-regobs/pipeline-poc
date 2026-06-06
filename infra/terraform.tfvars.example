@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars and fill in.
+
+# Must match the region your CodeConnections connection lives in.
+aws_region   = "ap-southeast-1"
+project_name = "poc-pipeline"
+
+# The GitHub repo you will push this POC to:
+github_owner = "your-org-or-user"
+github_repo  = "deploy-pipeline-poc"
+
+# Create a CodeConnections connection to GitHub in the AWS console first
+# (Developer Tools -> Settings -> Connections), authorize it, then paste its ARN.
+# Leave "" to skip creating the CodeBuild runner.
+github_connection_arn = ""

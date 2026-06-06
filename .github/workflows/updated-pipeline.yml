@@ -1,0 +1,145 @@
+name: Updated Pipeline (plan 1+2)
+
+# Plan 1 — inline ECR layer cache (no --no-cache, no prune): the slow uv sync
+# layer is reused when pyproject.toml is unchanged.
+# Plan 2 — Snyk scans moved to a separate job that runs in parallel and does
+# NOT gate deploy (deploy only `needs: build`).
+# Plan 3 (content-hash skip) intentionally left out of this POC.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-1
+  ECR_REPOSITORY: poc-pipeline-app
+  ECS_CLUSTER: poc-pipeline-cluster
+  ECS_SERVICE: poc-pipeline-svc
+  TASK_FAMILY: poc-pipeline-task
+  CONTAINER_NAME: poc-app
+  BUILD_CONTEXT: app
+
+jobs:
+  build:
+    name: Build (inline cache)
+    runs-on: codebuild-poc-pipeline-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      image_tag: ${{ steps.sha.outputs.full }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start timer
+        run: echo "BUILD_START=$(date +%s)" >> $GITHUB_ENV
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Commit SHA
+        id: sha
+        run: echo "full=${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ---- Build WITH inline cache. cache-from pulls the previous :latest and
+      # reuses its layers; cache-to type=inline embeds the cache into the image
+      # being pushed so the next run can reuse it. No prune, no --no-cache. ----
+      - name: Build and push (inline cache)
+        env:
+          REG: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --cache-from type=registry,ref="$REG/$ECR_REPOSITORY:latest" \
+            --cache-to type=inline \
+            -t "$REG/$ECR_REPOSITORY:${{ steps.sha.outputs.full }}" \
+            -t "$REG/$ECR_REPOSITORY:latest" \
+            --push \
+            "$BUILD_CONTEXT"
+
+      - name: Report build time
+        run: |
+          echo "### Updated pipeline — build took $(( $(date +%s) - BUILD_START ))s" >> $GITHUB_STEP_SUMMARY
+
+  security-scan:
+    name: Security scan (parallel, non-blocking)
+    runs-on: codebuild-poc-pipeline-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    if: ${{ secrets.SNYK_TOKEN != '' }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Snyk CLI
+        run: |
+          curl -sL https://static.snyk.io/cli/latest/snyk-linux -o snyk
+          chmod +x snyk && sudo mv snyk /usr/local/bin/
+
+      - name: Snyk Code (SAST)
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk code test "$BUILD_CONTEXT" --json > snyk-code.json || true
+
+      - name: Snyk Open Source (SCA)
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk test --file="$BUILD_CONTEXT/pyproject.toml" --package-manager=pip --json > snyk-oss.json || true
+
+  deploy:
+    name: Deploy (ECS rolling)
+    needs: build # NOT security-scan — scans run in parallel and never block deploy
+    runs-on: codebuild-poc-pipeline-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start timer
+        run: echo "DEPLOY_START=$(date +%s)" >> $GITHUB_ENV
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Register new task definition revision
+        id: register
+        env:
+          REG: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="$REG/$ECR_REPOSITORY:$IMAGE_TAG"
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" \
+            --query 'taskDefinition' > td.json
+          jq 'del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy,.deregisteredAt,.enableFaultInjection)' td.json > td-clean.json
+          jq --arg name "$CONTAINER_NAME" --arg image "$IMAGE" \
+            '.containerDefinitions |= map(if .name == $name then .image = $image else . end)' \
+            td-clean.json > td-new.json
+          ARN=$(aws ecs register-task-definition --cli-input-json file://td-new.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "arn=$ARN" >> $GITHUB_OUTPUT
+
+      - name: Update service + wait
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "${{ steps.register.outputs.arn }}" >/dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+
+      - name: Report deploy time
+        run: |
+          echo "### Updated pipeline — deploy took $(( $(date +%s) - DEPLOY_START ))s" >> $GITHUB_STEP_SUMMARY
