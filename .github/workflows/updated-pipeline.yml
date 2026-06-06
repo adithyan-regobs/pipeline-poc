@@ -74,26 +74,26 @@ jobs:
   security-scan:
     name: Security scan (parallel, non-blocking)
     runs-on: codebuild-poc-pipeline-runner-${{ github.run_id }}-${{ github.run_attempt }}
-    if: ${{ secrets.SNYK_TOKEN != '' }}
     continue-on-error: true
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Snyk CLI
+        if: ${{ env.SNYK_TOKEN != '' }}
         run: |
           curl -sL https://static.snyk.io/cli/latest/snyk-linux -o snyk
           chmod +x snyk && sudo mv snyk /usr/local/bin/
 
       - name: Snyk Code (SAST)
+        if: ${{ env.SNYK_TOKEN != '' }}
         continue-on-error: true
-        env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: snyk code test "$BUILD_CONTEXT" --json > snyk-code.json || true
 
       - name: Snyk Open Source (SCA)
+        if: ${{ env.SNYK_TOKEN != '' }}
         continue-on-error: true
-        env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: snyk test --file="$BUILD_CONTEXT/pyproject.toml" --package-manager=pip --json > snyk-oss.json || true
 
   deploy:

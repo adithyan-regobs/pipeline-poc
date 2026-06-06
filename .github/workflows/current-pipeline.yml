@@ -26,6 +26,8 @@ jobs:
     runs-on: codebuild-poc-pipeline-runner-${{ github.run_id }}-${{ github.run_attempt }}
     outputs:
       image_tag: ${{ steps.sha.outputs.full }}
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,20 +50,20 @@ jobs:
 
       # ---- Snyk scans run inline (sequential) — the current behaviour ----
       - name: Install Snyk CLI
-        if: ${{ secrets.SNYK_TOKEN != '' }}
+        if: ${{ env.SNYK_TOKEN != '' }}
         run: |
           curl -sL https://static.snyk.io/cli/latest/snyk-linux -o snyk
           chmod +x snyk && sudo mv snyk /usr/local/bin/
 
       - name: Snyk Code (SAST)
-        if: ${{ secrets.SNYK_TOKEN != '' }}
+        if: ${{ env.SNYK_TOKEN != '' }}
         continue-on-error: true
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: snyk code test "$BUILD_CONTEXT" --json > snyk-code.json || true
 
       - name: Snyk Open Source (SCA)
-        if: ${{ secrets.SNYK_TOKEN != '' }}
+        if: ${{ env.SNYK_TOKEN != '' }}
         continue-on-error: true
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
@@ -89,7 +91,7 @@ jobs:
             "$BUILD_CONTEXT"
 
       - name: Snyk Container
-        if: ${{ secrets.SNYK_TOKEN != '' }}
+        if: ${{ env.SNYK_TOKEN != '' }}
         continue-on-error: true
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
